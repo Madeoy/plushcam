@@ -37,7 +37,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-
   <canvas id=c></canvas>
   <div id=tm style="position:absolute;top:10px;left:50%;transform:translateX(-50%);background:#e22;padding:3px 10px;border-radius:12px;font-size:14px;display:none"></div>
   <div id=z><b>.6</b><b class=on>1x</b><b>3</b></div>
-  <div id=ver style="position:absolute;right:8px;bottom:6px;font-size:11px;opacity:.7;z-index:2">v3 · 11-28</div>
+  <div id=ver style="position:absolute;right:8px;bottom:6px;font-size:11px;opacity:.7;z-index:2">v4 · 11-28</div>
   <div id=dt style="position:absolute;left:6px;top:6px;font:12px monospace;background:#000a;padding:3px 6px;border-radius:4px;z-index:2;display:none;white-space:pre"></div>
 </div>
 <div id=m>
@@ -190,6 +190,7 @@ const iou = (a, b) => {
   return i / (a[2]*a[3] + b[2]*b[3] - i);
 };
 
+let bearIds = 0;
 async function detect() {
   try {
     if (m && v.readyState > 1 && v.videoWidth) {
@@ -200,6 +201,8 @@ async function detect() {
       dctx.drawImage(v, 0, 0, DW, dh);
       const snap = new Map(bears.map(b => [b, b.sh ? b.sh.slice() : [0, 0]]));
       const sx = v.videoWidth / DW, sy = v.videoHeight / dh;
+      // How far the tracker saw a bear move since this (slightly old) frame was taken
+      const off = b => { const s0 = snap.get(b) || [0, 0], s1 = b.sh || [0, 0]; return [s1[0] - s0[0], s1[1] - s0[1]]; };
       const kept = [];
       (await m.detect(dc, 8, 0.1))
         .filter(p => plushAnimalClasses.has(p.class))
@@ -211,17 +214,23 @@ async function detect() {
         .sort((a, b) => b.score - a.score)
         .forEach(p => { if (kept.length < 4 && !kept.some(k => iou(k.bbox, p.bbox) > .5)) kept.push(p); });
       const d = kept;
-      const nb = d.map(p => {
+      // Match ignoring class: the model often flips teddy bear <-> dog/cat between frames
+      const near = [];
+      d.forEach((p, i) => bears.forEach(b => {
+        const [bx, by, w, h] = p.bbox, f = off(b);
+        const dist = Math.hypot(b.x + b.w/2 - bx - f[0] - w/2, b.y + b.h/2 - by - f[1] - h/2) / Math.max(w, h, b.w, b.h);
+        if (dist < .7) near.push({i, b, dist});
+      }));
+      const match = [];
+      near.sort((a, c) => a.dist - c.dist).forEach(n => { if (!match[n.i] && !used.has(n.b)) { match[n.i] = n.b; used.add(n.b); } });
+      const nb = d.map((p, i) => {
         const [bx, by, w, h] = p.bbox;
-        // Match ignoring class: the model often flips teddy bear <-> dog/cat between frames
-        // Shift the (slightly old) detection box by how far the tracker saw the bear move since
-        const off = b => { const s0 = snap.get(b) || [0, 0], s1 = b.sh || [0, 0]; return [s1[0] - s0[0], s1[1] - s0[1]]; };
-        const o = bears.find(b => { if (used.has(b)) return false; const f = off(b);
-          return Math.hypot(b.x + b.w/2 - bx - f[0] - w/2, b.y + b.h/2 - by - f[1] - h/2) < Math.max(w, h, b.w, b.h) * .7; });
-        o && used.add(o);
+        const o = match[i];
         const of = o ? off(o) : [0, 0];
 
         return {
+          id: o ? o.id : ++bearIds,
+          miss: o ? o.miss : 0, up: o ? o.up : 0, conf: o ? o.conf : 0,
           cls: p.class,
           x: o ? o.x : bx, y: o ? o.y : by,
           w: o ? o.w : w, h: o ? o.h : h,
@@ -245,9 +254,7 @@ async function detect() {
       grabFrame(); // fresh frame for the eye finder
       bears.forEach(b => { if (nb.includes(b) || b.E) feat(b); });
       // Two entries following the same eyes: keep the more confident one
-      bears = bears.filter((b, i) => !(b.E && bears.some((o, j) => j !== i && o.E &&
-        Math.hypot(o.E.l[0] - b.E.l[0], o.E.l[1] - b.E.l[1]) < b.E.sep * .5 &&
-        ((o.lock || 0) > (b.lock || 0) || ((o.lock || 0) === (b.lock || 0) && j < i)))));
+      dedup();
     }
   } catch (e) {
     console.error('Teddy recognition failed; retrying', e);
@@ -257,6 +264,20 @@ async function detect() {
   // Run fast while the phone is still; back off while it's moving to keep the UI smooth
   setTimeout(detect, isStill(performance.now()) ? 30 : 200);
 }
+
+// Two entries on the same eyes: keep the two-eye one, then the more confident one
+function dedup() {
+  const rank = b => (b.E.one ? 0 : 100) + (b.lock || 0);
+  const drop = new Set();
+  bears.slice().sort((a, c) => (c.E ? rank(c) : -1) - (a.E ? rank(a) : -1)).forEach((b, i, all) => {
+    if (b.E && all.slice(0, i).some(o => o.E && !drop.has(o) && [o.E.l, o.E.r].some(q =>
+      [b.E.l, b.E.r].some(p => Math.hypot(p[0] - q[0], p[1] - q[1]) < Math.min(o.E.sep, b.E.sep) * .5)))) drop.add(b);
+  });
+  bears = bears.filter(b => !drop.has(b));
+}
+// Is there a second bear in view, clearly apart from this one?
+const twoBears = b => bears.some(o => o !== b &&
+  Math.abs(o.x + o.w/2 - b.x - b.w/2) > Math.min(o.w, b.w) * .5);
 
 // Stillness: compare tiny grayscale frames; low change = phone held fairly still
 const STILL = 6, STILL_MS = 120;
@@ -293,19 +314,24 @@ const bl = d => {
   const q = d < 0 ? 0 : d < 160 ? d/160 : d < 280 ? 1 : Math.max(0, 1 - (d - 280)/220);
   return q * q * (3 - 2 * q);
 };
-const nextBlink = () => Math.random() < .2 ? 350 : 1200 + Math.random() * 2300; // every ~1.2-3.5s, sometimes a double blink
+const nextBlink = () => Math.random() < .2 ? 550 : 1200 + Math.random() * 2300; // every ~1.2-3.5s, sometimes a double blink
 // Eyes are locked once the eye finder has found the same pair LOCK times while the phone is still.
 // Blink only while still and locked: first blink right away, then every ~1.2-3.5s.
 // Returns null when nothing should be drawn, else the lid level 0..1.
 const LOCK = 3;
+const GAP = 800; // ms between blink starts of different bears (a blink lasts 500ms)
+let lastBlink = {id: 0, t: -1e9};
 function bearBlink(b, t) {
   const E = b.E;
-  if (!E || !b.locked || t - E.ok > 200 || !isStill(t)) return null;
+  // conf = last time the eye finder saw these eyes; without that the tracker alone may have drifted
+  if (!E || !b.locked || t - E.ok > 200 || t - b.conf > 2500 || !isStill(t)) return null;
+  if (E.one && !twoBears(b)) return null;
   // Just locked: first blink within ~0.4s, randomised per bear so bears don't blink in unison
   if (b.bs == null) { b.bs = -1e9; b.ba = t + Math.random() * 400; }
   if (t >= b.ba) {
-    if (bears.some(o => o !== b && o.bs > 0 && Math.abs(t - o.bs) < 350)) b.ba = t + 250 + Math.random() * 600;
-    else { b.bs = t; b.ba = t + nextBlink(); }
+    // Never in sync: wait until any other bear's blink is well over, plus a random delay
+    if (lastBlink.id !== b.id && t - lastBlink.t < GAP) b.ba = lastBlink.t + GAP + Math.random() * 600;
+    else { b.bs = t; b.ba = t + nextBlink(); lastBlink = {id: b.id, t}; }
   }
   return bl(t - b.bs);
 }
@@ -390,14 +416,15 @@ function matchEye(T, tc, cx, cy, cell) {
   return {x: cx + fx * cell, y: cy + fy * cell, q: bs / (tc + 1)};
 }
 // (Re)grab eye templates at the current frame
-function anchor(b, l, r, R) {
+function anchor(b, l, r, R, one) {
   const E = b.E || (b.E = {v: [0, 0], bad: 0});
+  E.one = !!one; // only one eye visible: r is the same point as l
   E.l = [l[0], l[1]]; E.r = [r[0], r[1]];
   E.R = R;
   E.cell = Math.max(R * 6 / TS, .5 / fsc); // template covers ~3 eye-widths incl. surrounding fur
   E.tl = grid(l[0], l[1], E.cell, TS, E.tl || new Float32Array(TS * TS)); E.cl = norm(E.tl);
   E.tr = grid(r[0], r[1], E.cell, TS, E.tr || new Float32Array(TS * TS)); E.cr = norm(E.tr);
-  E.sep = E.sep0 = Math.hypot(r[0] - l[0], r[1] - l[1]);
+  E.sep = E.sep0 = one ? R * 8 : Math.hypot(r[0] - l[0], r[1] - l[1]);
   E.ang0 = Math.atan2(r[1] - l[1], r[0] - l[0]);
   E.bad = 0; E.ok = performance.now(); E.fid = frameId;
 }
@@ -412,7 +439,7 @@ function track(b, t) {
   const inF = m => m.x > E.R && m.y > E.R && m.x < v.videoWidth - E.R && m.y < v.videoHeight - E.R;
   const gl = ml.q < QOK && inF(ml), gr = mr.q < QOK && inF(mr);
   let nl, nr, both = false;
-  if (gl && gr) {
+  if (gl && gr && !E.one) {
     nl = [ml.x, ml.y]; nr = [mr.x, mr.y];
     both = Math.abs(Math.hypot(nr[0] - nl[0], nr[1] - nl[1]) - E.sep) < E.sep * .2;
   }
@@ -502,7 +529,25 @@ function feat(b) {
   // Only blobs inside the camera picture (the bear box can stick out past the edge)
   const inside = c => { const x = b.x + (c.x + .5) * cx, y = b.y + (c.y + .5) * cy;
     return x > 2*cx && y > 2*cy && x < v.videoWidth - 2*cx && y < v.videoHeight - 2*cy; };
-  const noses = cp.filter(c => c.a >= 3).sort((a, c) => c.a - a.a).slice(0, 80);
+  // Noses get their own gentler pass: a brown nose in dim light is only a bit darker than the muzzle
+  const nl = new Int32Array(n).fill(-1), soft = [];
+  const isSoft = i => { const x = i % GW, y = (i / GW) | 0; return L[i] < gm * 1.05 && L[i] < box(x, y, 14) * .78; };
+  for (let i = 0; i < n; i++) {
+    if (nl[i] >= 0 || !isSoft(i)) continue;
+    const st = [i];
+    nl[i] = soft.length;
+    let a = 0, sx = 0, sy = 0;
+    while (st.length) {
+      const j = st.pop(), x = j % GW, y = (j / GW) | 0;
+      a++; sx += x; sy += y;
+      for (const k of [j-1, j+1, j-GW, j+GW]) {
+        if (k < 0 || k >= n || Math.abs(k % GW - x) > 1) continue;
+        if (nl[k] < 0 && isSoft(k)) { nl[k] = soft.length; st.push(k); }
+      }
+    }
+    soft.push({a, x: sx/a, y: sy/a, r: Math.sqrt(a / Math.PI), soft: true});
+  }
+  const noses = cp.concat(soft).filter(c => c.a >= 3).sort((a, c) => c.a - a.a).slice(0, 100);
   const eyes = cp
     .filter(c => c.a >= 2 && c.a <= GW*GW*.05 && c.y > GH*.04 && c.y < GH*.8 && inside(c))
     .sort((a, c) => a.mn - c.mn || a.l - c.l)
@@ -515,8 +560,9 @@ function feat(b) {
     let p = eyes[i], q = eyes[j];
     if (p.x > q.x) [p, q] = [q, p];
     const ex = q.x - p.x, ey = q.y - p.y, sep = Math.hypot(ex, ey);
-    // |ey| up to 0.6*sep allows ~30 degrees of phone roll
-    if (sep < GW*.06 || sep > GW*.6 || Math.abs(ey) > sep*.6) continue;
+    // |ey| up to 0.42*sep allows ~23 degrees of phone roll; a full-body box is much wider than the eye gap
+    if (sep < GW*.06 || sep > GW*(b.h > b.w * 1.15 ? .41 : .6) || Math.abs(ey) > sep*.42) continue;
+    if (b.h > b.w * 1.15 && (p.x < GW*.1 || q.x > GW*.9)) continue; // not out at the edge of a full-body box
     const ratio = Math.min(p.r, q.r) / Math.max(p.r, q.r);
     if (ratio < .4 || Math.max(p.r, q.r) > sep*.35) continue;
     // Eyes are near-black beads, not fur shadows: one clearly black, the other at least fairly dark (may be half hidden in fur)
@@ -524,63 +570,109 @@ function feat(b) {
     const ux = -ey/sep, uy = ex/sep, vx = ex/sep, vy = ey/sep, mx = (p.x + q.x)/2, my = (p.y + q.y)/2;
     // Eyes are in the head, never on the chest (tall full-body box: upper part only; head close-up: looser)
     if (my > GH * (b.h > b.w * 1.3 ? .62 : .8)) continue;
-    let nose = null, na = 0;
+    // Both eyes sit in similar fur; a dark gap beside the head has a much darker surround than a real eye
+    const sp = box(p.x, p.y, 6), sq = box(q.x, q.y, 6);
+    if (Math.min(sp, sq) < Math.max(sp, sq) * .78) continue;
+    let nose = null, na = 0, nc = 0;
     for (const c of noses) {
       if (c === p || c === q) continue;
+      if (c.soft && (Math.hypot(c.x - p.x, c.y - p.y) < sep * .25 || Math.hypot(c.x - q.x, c.y - q.y) < sep * .25 || c.a > sep * sep * .5)) continue;
       const dx = c.x - mx, dy = c.y - my, al = (dx*ux + dy*uy)/sep, ac = Math.abs(dx*vx + dy*vy)/sep;
-      if (al < .15 || al > 1.1 || ac > .3 || c.r < Math.min(p.r, q.r) * .8 || c.r < sep * .09) continue;
-      if (!nose || c.a > nose.a) { nose = c; na = al; }
+      if (al < .15 || al > 1.1 || ac > .22 || c.r < Math.min(p.r, q.r) * .8 || c.r < sep * .09) continue;
+      if (!nose || c.a > nose.a) { nose = c; na = al; nc = ac; }
     }
     if (!nose) continue; // every plush face has a nose under the eyes; no nose = not eyes
     const rr = Math.max(2, Math.round(sep * .2));
     const muz = box(mx + ux*sep*.6, my + uy*sep*.6, rr), fore = box(mx - ux*sep*.5, my - uy*sep*.5, rr);
     // Bead/button eyes are the darkest spots on the face; fur shadows are not as black
-    let s = 10*ratio - 10*Math.abs(ey)/sep - 25*Math.max(p.mn, q.mn)/gm - 5*(p.l + q.l)/2/gm
+    let s = 10*ratio - 30*Math.max(0, Math.abs(ey)/sep - .1) - 20*nc - 10*Math.abs(ey)/sep - 25*Math.max(p.mn, q.mn)/gm - 5*(p.l + q.l)/2/gm
       - 10*Math.max(0, na - .6)
       + 3*Math.max(-1, Math.min(1, (muz - fore)/gm)) - 15*Math.max(0, my/GH - .6)
       - 5*Math.abs(mx/GW - .5) - 5*Math.abs(sep/GW - .3);
     if (E) s -= 10 * (Math.hypot(p.x - tl[0], p.y - tl[1]) + Math.hypot(q.x - tr[0], q.y - tr[1])) / sep;
     pairs.push({p, q, s, nose, na, mx, my, sep});
   }
-  if (!pairs.length) return; // tracker keeps following on its own
+  const A = (x, y) => [b.x + (x + .5) * cx, b.y + (y + .5) * cy];
+  if (!pairs.length) {
+    b.miss = (b.miss || 0) + 1; b.up = 0;
+    // A second bear that shows only one eye (turned head, hidden in fur): blink that one
+    if (b.miss >= 3 && twoBears(b) && (!E || E.one || performance.now() - b.conf > 1000)) oneEye();
+    return; // tracker keeps following on its own
+  }
+  b.miss = 0;
+  // Leaving one-eye mode takes a pair seen several times running (one stray dark spot must not pair up with the eye)
+  if (E && E.one && (b.up = (b.up || 0) + 1) < 4) { oneEye(); return; }
   pairs.sort((a, c) => c.s - a.s);
   const best = pairs[0];
 
-  const A = (x, y) => [b.x + (x + .5) * cx, b.y + (y + .5) * cy];
   const pl = A(best.p.x, best.p.y), pr = A(best.q.x, best.q.y);
   const R0 = Math.max(Math.min(Math.max(best.p.r, best.q.r), best.sep * .12) * cx, 2.5);
   const H = b.rh = (b.rh || []).concat([R0]).slice(-3);
   const R = H.slice().sort((a, c) => a - c)[H.length >> 1];
 
-  if (E) {
+  if (E && !E.one) {
     const d = Math.max(Math.hypot(pl[0] - E.l[0], pl[1] - E.l[1]), Math.hypot(pr[0] - E.r[0], pr[1] - E.r[1]));
     if (d < E.sep * .35) {
       if (isStill(performance.now())) b.lock = Math.min(6, (b.lock || 0) + 1);
-      b.dis = 0;
+      b.dis = 0; b.conf = performance.now();
       const mix = (a, c) => [a[0] + (c[0] - a[0]) * .5, a[1] + (c[1] - a[1]) * .5];
       anchor(b, mix(E.l, pl), mix(E.r, pr), R);
     } else if (++b.dis >= 2) {
       b.rh = [R0];
-      anchor(b, pl, pr, R0); b.lock = 0; b.locked = false; b.bs = null; b.dis = 0;
+      anchor(b, pl, pr, R0); b.lock = 0; b.locked = false; b.bs = null; b.dis = 0; b.conf = performance.now();
     }
   } else {
-    anchor(b, pl, pr, R); b.lock = 0; b.dis = 0;
+    anchor(b, pl, pr, R); b.lock = 0; b.locked = false; b.bs = null; b.dis = 0; b.conf = performance.now();
   }
   if (b.lock >= LOCK) b.locked = true;
 
   // A second face in the same box (two bears side by side detected as one): track it too
   const used = new Set([best.p, best.q, best.nose]);
-  const other = pairs.find(c => c.nose && c.s > best.s - 10 && c.na <= .7 && Math.max(c.p.mn, c.q.mn) < gm * .3 && !used.has(c.p) && !used.has(c.q) && !used.has(c.nose) &&
-    Math.hypot(c.mx - best.mx, c.my - best.my) > Math.max(c.sep, best.sep) * 1.2);
+  const other = pairs.find(c => c.nose && c.s > best.s - 10 && Math.min(c.sep, best.sep) > Math.max(c.sep, best.sep) * .5 && c.na <= .7 && Math.max(c.p.mn, c.q.mn) < gm * .3 && !used.has(c.p) && !used.has(c.q) && !used.has(c.nose) &&
+    Math.abs(c.mx - best.mx) > Math.max(c.sep, best.sep) * 1.4);
   if (other && bears.length < 4 && isStill(performance.now())) {
     const ol = A(other.p.x, other.p.y), or = A(other.q.x, other.q.y), sep = Math.hypot(or[0] - ol[0], or[1] - ol[1]);
     const mx = (ol[0] + or[0]) / 2, my = (ol[1] + or[1]) / 2;
     if (!bears.some(o => o.E && Math.hypot((o.E.l[0] + o.E.r[0])/2 - mx, (o.E.l[1] + o.E.r[1])/2 - my) < sep)) {
-      const t = performance.now(), nb = {cls: b.cls, x: mx - sep*1.6, y: my - sep*1.3, w: sep*3.2, h: sep*3.2,
+      const t = performance.now(), nb = {id: ++bearIds, miss: 0, conf: t, cls: b.cls, x: mx - sep*1.6, y: my - sep*1.3, w: sep*3.2, h: sep*3.2,
         t0: t, seen: t, lock: 0, dis: 0, bs: null, ba: 0, wv: false};
       anchor(nb, ol, or, Math.max(Math.min(Math.max(other.p.r, other.q.r), other.sep * .12) * cx, 2.5)); nb.lock = 0;
       bears.push(nb);
     }
+  }
+
+  // One near-black bead beside a nose, with something lighter around that nose
+  function oneEye() {
+    const full = b.h > b.w * 1.15;
+    let found = null;
+    for (const e of eyes) {
+      if (e.mn > gm * .3 || e.y > GH * (full ? .5 : .65) || e.x < GW * .12 || e.x > GW * .88) continue;
+      if (box(e.x, e.y, 5) - e.mn < gm * .3) continue;
+      const P = A(e.x, e.y);
+      // Not an eye that already belongs to another bear
+      if (bears.some(o => o !== b && o.E && Math.hypot((o.E.l[0] + o.E.r[0])/2 - P[0], (o.E.l[1] + o.E.r[1])/2 - P[1]) < o.E.sep * 1.3)) continue;
+      for (const c of noses) {
+        const dx = c.x - e.x, dy = c.y - e.y, d = Math.hypot(dx, dy);
+        if (c.r < e.r * 1.8 || c.r < GW * .03 || c.r > GW * .12 || d < c.r * 1.4 || d > c.r * 5 || dy < -d * .25 || dy > d * .92) continue;
+        const k = c.r * 1.6, inner = box(c.x, c.y, Math.round(c.r * .4));
+        const around = [[k, 0], [-k, 0], [0, k], [0, -k]].map(o => box(c.x + o[0], c.y + o[1], 1) - inner);
+        if (around.filter(q => q > gm * .15).length < 3) continue;
+        const s = (around.reduce((a, q) => a + q, 0) / 4) / gm * 10 - 25 * e.mn / gm - d / c.r;
+        if (!found || s > found.s) found = {e, s};
+      }
+    }
+    if (!found) return;
+    const p = A(found.e.x, found.e.y), R = Math.max(Math.min(found.e.r, GW * .035) * cx, 2.5);
+    const now = performance.now();
+    if (E && E.one && Math.hypot(p[0] - E.l[0], p[1] - E.l[1]) < E.sep * .35) {
+      if (isStill(now)) b.lock = Math.min(6, (b.lock || 0) + 1);
+      b.dis = 0;
+    } else if (!E || !E.one || ++b.dis >= 2) {
+      b.lock = 0; b.locked = false; b.bs = null; b.dis = 0;
+    } else return;
+    anchor(b, p, p, R, true);
+    b.conf = now;
+    if (b.lock >= LOCK) b.locked = true;
   }
 }
 // ==/TRACK==
@@ -875,7 +967,7 @@ setInterval(() => {
   if (!dbg) return;
   const t = performance.now();
   dt.textContent = `${isStill(t) ? 'STILL ' : 'moving'}  shake ${shake.toFixed(1)} (still < ${STILL})  ${fallbackActive ? 'backup' : 'webgl'}\n` +
-    (bears.length ? bears.map((b, i) => `bear ${i + 1}: ${b.E ? 'eyes' : 'no eyes'}  confirm ${Math.min(b.lock || 0, LOCK)}/${LOCK}${b.locked ? '  LOCKED' : ''}`).join('\n') : 'no bear');
+    (bears.length ? bears.map((b, i) => `bear ${i + 1}: ${b.E ? b.E.one ? 'one eye' : 'eyes' : 'no eyes'}  confirm ${Math.min(b.lock || 0, LOCK)}/${LOCK}${b.locked ? '  LOCKED' : ''}`).join('\n') : 'no bear');
 }, 200);
 
 // Keep the phone screen from dimming/locking while the camera is open
