@@ -176,50 +176,110 @@ const plushAnimalClasses = new Set([
   'elephant', 'bear', 'zebra', 'giraffe'
 ]);
 
+// Detection runs on a small copy of the frame (the model shrinks to 300px anyway)
+const DW = 416;
+const dc = document.createElement('canvas');
+const dctx = dc.getContext('2d');
+const iou = (a, b) => {
+  const x0 = Math.max(a[0], b[0]), y0 = Math.max(a[1], b[1]);
+  const x1 = Math.min(a[0] + a[2], b[0] + b[2]), y1 = Math.min(a[1] + a[3], b[1] + b[3]);
+  const i = Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
+  return i / (a[2]*a[3] + b[2]*b[3] - i);
+};
+
 async function detect() {
   try {
-    if (m && v.readyState > 1) {
+    if (m && v.readyState > 1 && v.videoWidth) {
       const now = performance.now();
       const used = new Set();
-  const d = (await m.detect(v, 20, 0.1))
-  .filter(p => plushAnimalClasses.has(p.class))
-  .filter(p => {
-    const area = p.bbox[2] * p.bbox[3];
-    return area > 1000 && area < v.videoWidth * v.videoHeight * 0.9;
-  })
-  .slice(0, 4);
+      const dh = Math.round(DW * v.videoHeight / v.videoWidth);
+      if (dc.width !== DW || dc.height !== dh) { dc.width = DW; dc.height = dh; }
+      dctx.drawImage(v, 0, 0, DW, dh);
+      const snap = new Map(bears.map(b => [b, b.sh ? b.sh.slice() : [0, 0]]));
+      const sx = v.videoWidth / DW, sy = v.videoHeight / dh;
+      const kept = [];
+      (await m.detect(dc, 8, 0.1))
+        .filter(p => plushAnimalClasses.has(p.class))
+        .map(p => ({class: p.class, score: p.score, bbox: [p.bbox[0]*sx, p.bbox[1]*sy, p.bbox[2]*sx, p.bbox[3]*sy]}))
+        .filter(p => {
+          const area = p.bbox[2] * p.bbox[3];
+          return area > 1000;
+        })
+        .sort((a, b) => b.score - a.score)
+        .forEach(p => { if (kept.length < 4 && !kept.some(k => iou(k.bbox, p.bbox) > .5)) kept.push(p); });
+      const d = kept;
       const nb = d.map(p => {
         const [bx, by, w, h] = p.bbox;
-        const o = bears.find(b => b.cls === p.class && !used.has(b) &&
-          Math.hypot(b.x + b.w/2 - bx - w/2, b.y + b.h/2 - by - h/2) < Math.max(w, h, b.w, b.h) * .7);
+        // Match ignoring class: the model often flips teddy bear <-> dog/cat between frames
+        // Shift the (slightly old) detection box by how far the tracker saw the bear move since
+        const off = b => { const s0 = snap.get(b) || [0, 0], s1 = b.sh || [0, 0]; return [s1[0] - s0[0], s1[1] - s0[1]]; };
+        const o = bears.find(b => { if (used.has(b)) return false; const f = off(b);
+          return Math.hypot(b.x + b.w/2 - bx - f[0] - w/2, b.y + b.h/2 - by - f[1] - h/2) < Math.max(w, h, b.w, b.h) * .7; });
         o && used.add(o);
+        const of = o ? off(o) : [0, 0];
 
         return {
           cls: p.class,
           x: o ? o.x : bx, y: o ? o.y : by,
           w: o ? o.w : w, h: o ? o.h : h,
-          tx: bx, ty: by, tw: w, th: h,
+          tx: bx + of[0], ty: by + of[1], tw: w, th: h,
           pr: o ? o.pr : Math.random()*4|0,
           tb: o ? o.tb : Math.random() < .5 ? 1 : -1,
           t0: o ? o.t0 : now,
           ph: o ? o.ph : Math.random()*9,
           wv: o ? o.wv : null,
           sd: o ? o.sd : Math.random() < .5 ? 1 : -1,
-          f: o && o.f, fh: o && o.fh, a: o && o.a, ah: o && o.ah,
+          E: o && o.E, rh: o && o.rh, sh: o && o.sh, dis: o ? o.dis : 0, locked: o && o.locked,
+          lock: o ? o.lock : 0, bs: o ? o.bs : null, ba: o ? o.ba : 0,
           seen: now
         };
       });
 
-      bears = nb.concat(bears.filter(b => !used.has(b) && now - b.seen < 1200));
+      // Keep bears the detector lost (e.g. very close up) while the eye tracker still has them
+      const alive = b => now - b.seen < 1200 || (b.E && now - b.E.ok < 300);
+      bears = nb.concat(bears.filter(b => !used.has(b) && alive(b)));
       bears.forEach(b => { if (b.wv == null) b.wv = !bears.some(o => o.wv); });
-      nb.forEach(feat);
+      grabFrame(); // fresh frame for the eye finder
+      bears.forEach(b => { if (nb.includes(b) || b.E) feat(b); });
+      // Two entries following the same eyes: keep the more confident one
+      bears = bears.filter((b, i) => !(b.E && bears.some((o, j) => j !== i && o.E &&
+        Math.hypot(o.E.l[0] - b.E.l[0], o.E.l[1] - b.E.l[1]) < b.E.sep * .5 &&
+        ((o.lock || 0) > (b.lock || 0) || ((o.lock || 0) === (b.lock || 0) && j < i)))));
     }
   } catch (e) {
     console.error('Teddy recognition failed; retrying', e);
     setTimeout(detect, 1000);
     return;
   }
-  setTimeout(detect, 150);
+  // Run fast while the phone is still; back off while it's moving to keep the UI smooth
+  setTimeout(detect, isStill(performance.now()) ? 30 : 200);
+}
+
+// Stillness: compare tiny grayscale frames; low change = phone held fairly still
+const STILL = 6, STILL_MS = 200;
+const mc = document.createElement('canvas');
+mc.width = 32; mc.height = 24;
+const mctx = mc.getContext('2d', {willReadFrequently: true});
+let prevM = null, shake = 99, stillSince = 0;
+const isStill = t => stillSince > 0 && t - stillSince > STILL_MS;
+function motion() {
+  if (v.readyState > 1) {
+    mctx.drawImage(v, 0, 0, 32, 24);
+    const d = mctx.getImageData(0, 0, 32, 24).data;
+    const g = new Uint8Array(768);
+    let s = 0;
+    for (let i = 0; i < 768; i++) {
+      g[i] = d[i*4]*.3 + d[i*4+1]*.59 + d[i*4+2]*.11;
+      if (prevM) s += Math.abs(g[i] - prevM[i]);
+    }
+    if (prevM) {
+      shake += (s / 768 - shake) * .5;
+      if (shake < STILL) stillSince = stillSince || performance.now();
+      else stillSince = 0;
+    }
+    prevM = g;
+  }
+  setTimeout(motion, 80);
 }
 
 const bl = d => {
@@ -227,58 +287,183 @@ const bl = d => {
   return q * q * (3 - 2 * q);
 };
 const nextBlink = () => Math.random() < .15 ? 400 : 2000 + Math.random() * 4000;
-let sharedBlinkStart = 0, sharedBlinkAt = performance.now() + 1200;
-const blinkLevel = t => {
-  if (t >= sharedBlinkAt) {
-    sharedBlinkStart = t;
-    sharedBlinkAt = t + nextBlink();
+// Eyes count as locked after the eye finder agrees with the tracker LOCK times.
+// Returns null when nothing should be drawn, else the lid level 0..1.
+// First blink waits for the phone to be still; later blinks follow the eyes while moving.
+const LOCK = 2;
+function bearBlink(b, t) {
+  const E = b.E;
+  if (!E) return null;
+  const ok = b.locked && t - E.ok < 200;
+  const mid = b.bs != null && t - b.bs < 500;
+  if (!ok && !mid) return null;
+  if (ok && (b.bs == null ? isStill(t) : t >= b.ba)) {
+    b.bs = t;
+    b.ba = t + nextBlink();
   }
-  return bl(t - sharedBlinkStart);
-};
+  return b.bs == null ? null : bl(t - b.bs);
+}
 
-const rel = b => b.a && {
-  l: [(b.a.l[0] - b.x)/b.w, (b.a.l[1] - b.y)/b.h],
-  r: [(b.a.r[0] - b.x)/b.w, (b.a.r[1] - b.y)/b.h],
-  n: [(b.a.n[0] - b.x)/b.w, (b.a.n[1] - b.y)/b.h]
-};
+// ==TRACK== shared low-res frame, eye finder (feat) and per-frame eye tracker
+const FW = 480;
+let FL = null, FH = 0, fsc = 1, frameId = 0;
+const frc = document.createElement('canvas');
+const frx = frc.getContext('2d', {willReadFrequently: true});
+function grabFrame() {
+  if (!(v.readyState > 1 && v.videoWidth)) return false;
+  const fh = Math.round(FW * v.videoHeight / v.videoWidth);
+  if (frc.width !== FW || frc.height !== fh || !FL) { frc.width = FW; frc.height = fh; FL = new Float32Array(FW * fh); }
+  FH = fh; fsc = FW / v.videoWidth;
+  frx.drawImage(v, 0, 0, FW, fh);
+  const d = frx.getImageData(0, 0, FW, fh).data;
+  for (let i = 0, n = FW * fh; i < n; i++) FL[i] = d[i*4]*.3 + d[i*4+1]*.59 + d[i*4+2]*.11;
+  frameId++;
+  return true;
+}
+// Bilinear luminance at video-pixel coordinates
+function lum(vx, vy) {
+  let x = vx * fsc - .5, y = vy * fsc - .5;
+  if (x < 0) x = 0; else if (x > FW - 1.001) x = FW - 1.001;
+  if (y < 0) y = 0; else if (y > FH - 1.001) y = FH - 1.001;
+  const x0 = x | 0, y0 = y | 0, ax = x - x0, ay = y - y0, i = y0 * FW + x0;
+  return (FL[i]*(1-ax) + FL[i+1]*ax) * (1-ay) + (FL[i+FW]*(1-ax) + FL[i+FW+1]*ax) * ay;
+}
+const TS = 16, SR = 12, QOK = .55, WN = TS + 2 * SR;
+const win = new Float32Array(WN * WN), WI = new Float64Array((WN + 1) * (WN + 1));
+function grid(cx, cy, cell, n, out) {
+  const o = (n - 1) / 2;
+  let k = 0;
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) out[k++] = lum(cx + (x - o) * cell, cy + (y - o) * cell);
+  return out;
+}
+function norm(a) {
+  let m = 0, s = 0;
+  for (let i = 0; i < a.length; i++) m += a[i];
+  m /= a.length;
+  for (let i = 0; i < a.length; i++) { a[i] -= m; s += Math.abs(a[i]); }
+  return s / a.length;
+}
+// Find template T near (cx,cy); exposure-invariant SAD, coarse-to-fine, sub-pixel
+function matchEye(T, tc, cx, cy, cell) {
+  const n = WN, n1 = n + 1;
+  grid(cx, cy, cell, n, win);
+  for (let y = 0; y < n; y++) {
+    let row = 0;
+    for (let x = 0; x < n; x++) { row += win[y*n + x]; WI[(y+1)*n1 + x+1] = WI[y*n1 + x+1] + row; }
+  }
+  const sad = (ox, oy) => {
+    const x0 = ox + SR, y0 = oy + SR;
+    const m = (WI[(y0+TS)*n1 + x0+TS] - WI[y0*n1 + x0+TS] - WI[(y0+TS)*n1 + x0] + WI[y0*n1 + x0]) / (TS * TS);
+    let s = 0;
+    for (let y = 0; y < TS; y++) {
+      const r = (y0 + y) * n + x0, tr = y * TS;
+      for (let x = 0; x < TS; x++) s += Math.abs(win[r + x] - m - T[tr + x]);
+    }
+    return s / (TS * TS);
+  };
+  let bx = 0, by = 0, bs = 1e9;
+  for (let oy = -SR; oy <= SR; oy += 2) for (let ox = -SR; ox <= SR; ox += 2) {
+    const s = sad(ox, oy);
+    if (s < bs) { bs = s; bx = ox; by = oy; }
+  }
+  const x0 = bx, y0 = by;
+  for (let oy = y0 - 1; oy <= y0 + 1; oy++) for (let ox = x0 - 1; ox <= x0 + 1; ox++) {
+    if (ox < -SR || ox > SR || oy < -SR || oy > SR || (ox === x0 && oy === y0)) continue;
+    const s = sad(ox, oy);
+    if (s < bs) { bs = s; bx = ox; by = oy; }
+  }
+  let fx = bx, fy = by;
+  if (bx > -SR && bx < SR) {
+    const a = sad(bx - 1, by), c = sad(bx + 1, by), dn = a - 2*bs + c;
+    if (dn > 1e-6) fx += Math.max(-.5, Math.min(.5, (a - c) / (2 * dn)));
+  }
+  if (by > -SR && by < SR) {
+    const a = sad(bx, by - 1), c = sad(bx, by + 1), dn = a - 2*bs + c;
+    if (dn > 1e-6) fy += Math.max(-.5, Math.min(.5, (a - c) / (2 * dn)));
+  }
+  return {x: cx + fx * cell, y: cy + fy * cell, q: bs / (tc + 1)};
+}
+// (Re)grab eye templates at the current frame
+function anchor(b, l, r, R) {
+  const E = b.E || (b.E = {v: [0, 0], bad: 0});
+  E.l = [l[0], l[1]]; E.r = [r[0], r[1]];
+  E.R = R;
+  E.cell = Math.max(R * 4 / TS, .5 / fsc);
+  E.tl = grid(l[0], l[1], E.cell, TS, E.tl || new Float32Array(TS * TS)); E.cl = norm(E.tl);
+  E.tr = grid(r[0], r[1], E.cell, TS, E.tr || new Float32Array(TS * TS)); E.cr = norm(E.tr);
+  E.sep = E.sep0 = Math.hypot(r[0] - l[0], r[1] - l[1]);
+  E.ang0 = Math.atan2(r[1] - l[1], r[0] - l[0]);
+  E.bad = 0; E.ok = performance.now(); E.fid = frameId;
+}
+// Follow the eyes frame by frame (pans, tilts, roll, zoom); moves the bear box with them
+function track(b, t) {
+  const E = b.E;
+  if (!E || E.fid === frameId) return;
+  E.fid = frameId;
+  const ml = matchEye(E.tl, E.cl, E.l[0] + E.v[0], E.l[1] + E.v[1], E.cell);
+  const mr = matchEye(E.tr, E.cr, E.r[0] + E.v[0], E.r[1] + E.v[1], E.cell);
+  const gl = ml.q < QOK, gr = mr.q < QOK;
+  let nl, nr, both = false;
+  if (gl && gr) {
+    nl = [ml.x, ml.y]; nr = [mr.x, mr.y];
+    both = Math.abs(Math.hypot(nr[0] - nl[0], nr[1] - nl[1]) - E.sep) < E.sep * .2;
+  }
+  if (!both) {
+    if (!gl && !gr) {
+      if (++E.bad > 4) { b.E = null; b.lock = 0; b.locked = false; b.bs = null; }
+      return;
+    }
+    const m = gl && (!gr || ml.q <= mr.q) ? ml : mr, o = m === ml ? E.l : E.r;
+    const dx = m.x - o[0], dy = m.y - o[1];
+    nl = [E.l[0] + dx, E.l[1] + dy]; nr = [E.r[0] + dx, E.r[1] + dy];
+  }
+  E.bad = 0; E.ok = t;
+  const dx = (nl[0] + nr[0] - E.l[0] - E.r[0]) / 2, dy = (nl[1] + nr[1] - E.l[1] - E.r[1]) / 2;
+  E.v = [dx * .5, dy * .5];
+  E.l = nl; E.r = nr;
+  b.x += dx; b.y += dy;
+  if (b.tx != null) { b.tx += dx; b.ty += dy; }
+  b.sh = [(b.sh ? b.sh[0] : 0) + dx, (b.sh ? b.sh[1] : 0) + dy];
+  if (both) {
+    const s = Math.hypot(nr[0] - nl[0], nr[1] - nl[1]), ang = Math.atan2(nr[1] - nl[1], nr[0] - nl[0]);
+    E.sep = s;
+    // Moving closer/farther or rolling the phone changes how the eyes look: re-grab templates
+    if (Math.abs(s / E.sep0 - 1) > .08 || Math.abs(ang - E.ang0) > .14) anchor(b, nl, nr, E.R * s / E.sep0);
+  }
+}
+function trackAll(t) {
+  if (bears.some(b => b.E) && grabFrame()) bears.forEach(b => track(b, t));
+}
 
-const ONLY_BLINK = 1;
-const S = Math.sin;
-const fc = document.createElement('canvas');
-const fx = fc.getContext('2d', {willReadFrequently: true});
-
+// Eye finder: dark-blob pair search inside the head area of the bear box.
+// Head area = top of box, at most ~1 box-width tall, so it works for close-ups and full bodies.
 function feat(b) {
-  const GW = 96, GH = 80, n = GW * GH;
-  fc.width = GW; fc.height = GH;
-  fx.drawImage(v, b.x, b.y, b.w, b.h * .6, 0, 0, GW, GH);
-  const d = fx.getImageData(0, 0, GW, GH).data;
+  if (!FL || !(b.w > 8 && b.h > 8)) return;
+  const GW = 96;
+  const rw = b.w, rh = Math.min(b.h * .85, b.w * 1.1);
+  const GH = Math.max(40, Math.min(110, Math.round(GW * rh / rw)));
+  const n = GW * GH, cx = rw / GW, cy = rh / GH;
   const L = new Float32Array(n);
   const I = new Float64Array((GW + 1) * (GH + 1));
   let gm = 0;
-
-  for (let i = 0; i < n; i++) {
-    L[i] = d[i*4]*.3 + d[i*4+1]*.59 + d[i*4+2]*.11;
-    gm += L[i];
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    const q = lum(b.x + (x + .5) * cx, b.y + (y + .5) * cy);
+    L[y*GW + x] = q; gm += q;
   }
   gm /= n;
-
   for (let y = 0; y < GH; y++) {
     let row = 0;
-    for (let x = 0; x < GW; x++) {
-      row += L[y*GW + x];
-      I[(y+1)*(GW+1) + x+1] = I[y*(GW+1) + x+1] + row;
-    }
+    for (let x = 0; x < GW; x++) { row += L[y*GW + x]; I[(y+1)*(GW+1) + x+1] = I[y*(GW+1) + x+1] + row; }
   }
-
+  const box = (x, y, r) => {
+    const x0 = Math.max(0, x-r), x1 = Math.min(GW, x+r+1), y0 = Math.max(0, y-r), y1 = Math.min(GH, y+r+1);
+    return (I[y1*(GW+1)+x1] - I[y0*(GW+1)+x1] - I[y1*(GW+1)+x0] + I[y0*(GW+1)+x0]) / ((x1-x0)*(y1-y0));
+  };
+  // Two neighbourhood sizes so both small (far) and big (close-up) eyes come out solid
   const dk = new Uint8Array(n);
-  for (let y = 0; y < GH; y++) {
-    for (let x = 0; x < GW; x++) {
-      const x0 = Math.max(0, x-8), x1 = Math.min(GW, x+9);
-      const y0 = Math.max(0, y-8), y1 = Math.min(GH, y+9);
-      const m = (I[y1*(GW+1)+x1] - I[y0*(GW+1)+x1] - I[y1*(GW+1)+x0] + I[y0*(GW+1)+x0]) / ((x1-x0)*(y1-y0));
-      const l = L[y*GW + x];
-      if (l < m*.65 && l < gm*.8) dk[y*GW + x] = 1;
-    }
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    const l = L[y*GW + x];
+    if (l < gm * .8 && (l < box(x, y, 8) * .65 || l < box(x, y, 16) * .65)) dk[y*GW + x] = 1;
   }
 
   const cp = [], lab = new Int32Array(n).fill(-1);
@@ -293,80 +478,66 @@ function feat(b) {
         a++; sx += x; sy += y; sl += L[j];
         for (const k of [j-1, j+1, j-GW, j+GW]) {
           if (k < 0 || k >= n || Math.abs(k % GW - x) > 1) continue;
-          if (dk[k] && lab[k] < 0) {
-            lab[k] = cp.length;
-            st.push(k);
-          }
+          if (dk[k] && lab[k] < 0) { lab[k] = cp.length; st.push(k); }
         }
       }
       cp.push({a, x: sx/a, y: sy/a, l: sl/a});
     }
   }
 
-  const big = cp.filter(c => c.a >= 3 && c.x > GW*.12 && c.x < GW*.88);
+  const big = cp.filter(c => c.a >= 3 && c.x > GW*.1 && c.x < GW*.9);
   let N = null, ns = 0;
   for (const c of big) {
-    if (c.y < GH*.15 || c.y > GH*.78 || c.x < GW*.2 || c.x > GW*.8) continue;
+    if (c.y < GH*.1 || c.y > GH*.9 || c.x < GW*.2 || c.x > GW*.8) continue;
     const s = c.a * (1 - Math.abs(c.x/GW - .5)*1.5);
     if (s > ns) { ns = s; N = c; }
   }
 
   const eyes = big
-    .filter(c => c.a <= GW*GW*.035 && c.x > GW*.15 && c.x < GW*.85 && c.y > GH*.25 && c.y < GH*.7)
+    .filter(c => c.a <= GW*GW*.06 && c.y > GH*.08 && c.y < GH*.75)
     .sort((a, b) => b.a - a.a)
     .slice(0, 48);
+  // Tracked eye positions in grid units, to prefer the pair we're already following
+  const E = b.E, G = q => [(q[0] - b.x) / cx - .5, (q[1] - b.y) / cy - .5];
+  const tl = E && G(E.l), tr = E && G(E.r);
   let El = null, Er = null, bs = -1e9;
-
   for (const p of eyes) {
     for (const q of eyes) {
       if (p.x >= q.x) continue;
       const sep = q.x - p.x, dy = Math.abs(p.y - q.y);
       const ratio = Math.min(p.a, q.a) / Math.max(p.a, q.a);
-      if (p.x > GW*.5 || q.x < GW*.5 || sep < GW*.12 || sep > GW*.65 || dy > GH*.18 || ratio < .25) continue;
-      if (N && p !== N && q !== N && ((p.y+q.y)/2 > N.y || Math.abs((p.x+q.x)/2 - N.x) > GW*.1 || N.y - (p.y+q.y)/2 > sep*.7)) continue;
-      const trackCost = b.f ? Math.hypot(p.x - b.f.l[0]*GW, p.y - b.f.l[1]/.6*GH) + Math.hypot(q.x - b.f.r[0]*GW, q.y - b.f.r[1]/.6*GH) : 0;
-      const s = Math.min(p.a, q.a) - .5*Math.abs(p.a - q.a) - 2*dy - .35*Math.abs(sep - GW*.34) - .2*Math.abs((p.x+q.x)/2 - GW*.5) - 20*(p.l + q.l)/2 / gm - trackCost*1.5;
+      // dy up to 0.6*sep allows ~30 degrees of phone roll
+      if (p.x > GW*.6 || q.x < GW*.4 || sep < GW*.1 || sep > GW*.65 || dy > sep*.6 || ratio < .25) continue;
+      const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2;
+      if (N && p !== N && q !== N && (my > N.y || Math.abs(mx - N.x) > sep*.6 || N.y - my > sep*.8)) continue;
+      const trackCost = E ? Math.hypot(p.x - tl[0], p.y - tl[1]) + Math.hypot(q.x - tr[0], q.y - tr[1]) : 0;
+      const s = Math.min(p.a, q.a) - .5*Math.abs(p.a - q.a) - dy - .2*Math.abs(sep - GW*.3) - .2*Math.abs(mx - GW*.5) - 20*(p.l + q.l)/2/gm - trackCost*1.5;
       if (s > bs) { bs = s; El = p; Er = q; }
     }
   }
+  if (!El || !Er) return; // tracker keeps following on its own
 
-  if (!El || !Er) return;
-  if (!N) N = {x: (El.x + Er.x)/2, y: (El.y + Er.y)/2, a: Math.min(El.a, Er.a)};
+  const A = c => [b.x + (c.x + .5) * cx, b.y + (c.y + .5) * cy];
+  const pl = A(El), pr = A(Er);
+  const R0 = Math.min(Math.sqrt(Math.max(El.a, Er.a) / Math.PI), (Er.x - El.x) * .3) * cx;
+  const H = b.rh = (b.rh || []).concat([R0]).slice(-3);
+  const R = H.slice().sort((a, c) => a - c)[H.length >> 1];
 
-  const U = c => [(c.x + .5)/GW, (c.y + .5)/GH * .6];
-  const f = {
-    l: U(El), r: U(Er), n: U(N),
-    e: Math.sqrt(Math.max(El.a, Er.a) / Math.PI) / GW
-  };
-
-  // Strong absolute pinning so lids stay glued to the black eyes
-  const P = q => [b.x + q[0]*b.w, b.y + q[1]*b.h];
-  if (b.tx != null && Math.hypot(b.tx - b.x, b.ty - b.y) > b.w * .12) b.ah = [];
-  const AH = b.ah = (b.ah || []).concat([{l: P(f.l), r: P(f.r), n: P(f.n)}]).slice(-2);
-
-  const md = a => { a.sort((p, q) => p - q); return a[a.length >> 1]; };
-  const o = {};
-  for (const k of ['l', 'r', 'n']) {
-    o[k] = [0, 1].map(z => md(AH.map(h => h[k][z])));
+  if (E) {
+    const d = Math.max(Math.hypot(pl[0] - E.l[0], pl[1] - E.l[1]), Math.hypot(pr[0] - E.r[0], pr[1] - E.r[1]));
+    if (d < E.sep * .35) {
+      b.lock = Math.min(6, (b.lock || 0) + 1); b.dis = 0;
+      const mix = (a, c) => [a[0] + (c[0] - a[0]) * .5, a[1] + (c[1] - a[1]) * .5];
+      anchor(b, mix(E.l, pl), mix(E.r, pr), R);
+    } else if (++b.dis >= 3) {
+      anchor(b, pl, pr, R); b.lock = 1; b.locked = false; b.dis = 0;
+    }
+  } else {
+    anchor(b, pl, pr, R); b.lock = 1; b.dis = 0;
   }
-  b.a = o;
-
-  // Median filter on relative features
-  const H = b.fh = (b.fh || []).concat([f]).slice(-3);
-  if (H.length < 2) return;
-
-  const m = {e: md(H.map(h => h.e))};
-  for (const k of ['l', 'r', 'n']) {
-    m[k] = [0, 1].map(z => md(H.map(h => h[k][z])));
-  }
-
-  if (!b.f) { b.f = m; return; }
-
-  for (const k of ['l', 'r', 'n']) {
-    for (const z of [0, 1]) b.f[k][z] += (m[k][z] - b.f[k][z]) * .8;
-  }
-  b.f.e += (m.e - b.f.e) * .8;
+  if (b.lock >= LOCK) b.locked = true;
 }
+// ==/TRACK==
 
 const FS = `
 precision highp float;
@@ -388,20 +559,21 @@ void main() {
 
     for (int k = 0; k < 2; k++) {
       vec2 E = k == 0 ? EL[i].xy : ER[i].xy;
+      vec2 ax = EL[i].zw, ay = vec2(-ax.y, ax.x);
 
       float dist = length(p - E);
       float disc = 1. - smoothstep(R * 0.92, R * 1.05, dist);
 
       if (disc > 0.) {
-        float yl = E.y - R + 2.15 * R * Q[i].z;
-        float edge = smoothstep(yl - R * 0.07, yl + R * 0.07, p.y);
+        float yl = -R + 2.15 * R * Q[i].z;
+        float edge = smoothstep(yl - R * 0.07, yl + R * 0.07, dot(p - E, ay));
         float w = disc * (1. - edge);
 
         // Clone fur from around the eye
-        vec2 up   = vec2(0.0, -R * 1.6);
-        vec2 left = vec2(-R * 1.4, -R * 0.3);
-        vec2 right= vec2( R * 1.4, -R * 0.3);
-        vec2 up2  = vec2(0.0, -R * 2.2);
+        vec2 up   = ay * (-R * 1.6);
+        vec2 left = ax * (-R * 1.4) + ay * (-R * 0.3);
+        vec2 right= ax * ( R * 1.4) + ay * (-R * 0.3);
+        vec2 up2  = ay * (-R * 2.2);
 
         vec4 fur = 0.28 * (
           texture2D(T, (p + up) / Z) +
@@ -479,6 +651,7 @@ try {
         return;
       }
       lastRender = t;
+      trackAll(t);
 
       if (v.videoWidth && (c.width !== v.videoWidth || c.height !== v.videoHeight)) {
         c.width = v.videoWidth;
@@ -513,19 +686,18 @@ try {
             a = cl(al / .18);
             a = a * a * (3 - 2 * a);
 
-            if (a) {
-              const r = Math.max((b.f && b.f.e || .025) * b.w, 3.5);
-              const f = rel(b) || b.f || {l: [.38,.25], r: [.62,.25], n: [.5,.36]};
-              const X = u => face === 'user' ? c.width - (b.x + u * b.w) : b.x + u * b.w;
-              const Y = w => b.y + w * b.h;
+            const lv = a ? bearBlink(b, t) : null;
+            if (lv != null) {
+              const E = b.E, r = Math.max(E.R, 3.5);
+              const an = Math.atan2(E.r[1] - E.l[1], E.r[0] - E.l[0]), ca = Math.cos(an), sa = Math.sin(an);
 
-              A.B.push(face === 'user' ? c.width - b.x - b.w : b.x, b.y, b.w, b.h);
+              A.B.push(b.x, b.y, b.w, b.h);
               A.P.push(a, 0, 0, 0);
-              A.Q.push(0, 0, a * blinkLevel(t), 0);
-              A.DE.push(X(f.l[0]), Y(f.l[1]), X(f.r[0]), Y(f.r[1]));
-              A.EL.push(X(f.l[0]), Y(f.l[1]), 0, 0);
-              A.ER.push(X(f.r[0]), Y(f.r[1]), 0, 0);
-              A.N.push(X(f.n[0]), Y(f.n[1]), r, 0);
+              A.Q.push(0, 0, a * lv, 0);
+              A.DE.push(E.l[0], E.l[1], E.r[0], E.r[1]);
+              A.EL.push(E.l[0], E.l[1], ca, sa);
+              A.ER.push(E.r[0], E.r[1], ca, sa);
+              A.N.push(0, 0, r, 0);
               continue;
             }
           }
@@ -578,6 +750,7 @@ function fallbackDraw() {
     return;
   }
   lastRender = t;
+  trackAll(t);
   if (w && h) {
     if (fcam.width !== w || fcam.height !== h) {
       fcam.width = w; fcam.height = h;
@@ -602,15 +775,16 @@ function fallbackDraw() {
 
     for (const b of bears) {
       const age = (t - b.t0) / 1000;
-      const blink = Math.min(1, Math.max(0, age / .18)) * blinkLevel(t);
+      const lv = bearBlink(b, t);
+      if (lv == null) continue;
+      const blink = Math.min(1, Math.max(0, age / .18)) * lv;
       if (blink < .05) continue;
 
-      const faceFeatures = Object.assign({e: .025, l: [.38,.25], r: [.62,.25]}, b.f, rel(b));
-      const r = Math.max((faceFeatures.e || .025) * b.w, 3.5);
+      const E = b.E, r = Math.max(E.R, 3.5);
+      const an = Math.atan2(E.r[1] - E.l[1], E.r[0] - E.l[0]);
 
-      for (const eye of [faceFeatures.l, faceFeatures.r]) {
-        const x = b.x + eye[0] * b.w;
-        const y = b.y + eye[1] * b.h;
+      for (const eye of [E.l, E.r]) {
+        const x = eye[0], y = eye[1];
 
         patchCtx.drawImage(v, x - r*2.5, y - r*3.2, r*5, r*5, 0, 0, 24, 24);
         const d = patchCtx.getImageData(0, 0, 24, 24).data;
@@ -626,7 +800,7 @@ function fallbackDraw() {
 
         fctx.fillStyle = `rgb(${rr/n|0},${gg/n|0},${bb/n|0})`;
         fctx.beginPath();
-        fctx.ellipse(x, y, r * 1.25, r * 1.25 * blink, 0, 0, Math.PI * 2);
+        fctx.ellipse(x, y, r * 1.25, r * 1.25 * blink, an, 0, Math.PI * 2);
         fctx.fill();
       }
     }
@@ -640,7 +814,22 @@ c.addEventListener('webglcontextlost', e => {
   useFallback();
 });
 
+// Keep the phone screen from dimming/locking while the camera is open
+let wakeLock = null;
+async function keepAwake() {
+  try {
+    if ('wakeLock' in navigator && !wakeLock && document.visibilityState === 'visible') {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    }
+  } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') keepAwake();
+});
+
 document.addEventListener('pointerdown', () => {
+  keepAwake();
   const d = document.documentElement;
   document.fullscreenElement || d.requestFullscreen?.({navigationUI: 'hide'}).catch(() => {});
 });
@@ -650,10 +839,20 @@ navigator.serviceWorker && navigator.serviceWorker.register('sw.js');
 async function start() {
   try {
     if (!window.isSecureContext) throw new Error('Camera access requires HTTPS or localhost');
+    // Load + warm up the model while the camera starts (first run compiles GPU shaders)
+    const ml = cocoSsd.load().then(async mm => {
+      const w = document.createElement('canvas');
+      w.width = DW; w.height = DW * 3 / 4;
+      await mm.detect(w, 1, .5);
+      return mm;
+    });
+    ml.catch(() => {});
     await cam();
+    keepAwake();
     if (glReady) draw();
     else useFallback();
-    m = await cocoSsd.load();
+    motion();
+    m = await ml;
     detect();
   } catch (e) {
     console.error('Could not start teddy camera', e);
