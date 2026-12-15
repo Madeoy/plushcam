@@ -37,7 +37,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-
   <canvas id=c></canvas>
   <div id=tm style="position:absolute;top:10px;left:50%;transform:translateX(-50%);background:#e22;padding:3px 10px;border-radius:12px;font-size:14px;display:none"></div>
   <div id=z><b>.6</b><b class=on>1x</b><b>3</b></div>
-  <div id=ver style="position:absolute;right:8px;bottom:6px;font-size:11px;opacity:.7;z-index:2">v5c · 12-14</div>
+  <div id=ver style="position:absolute;right:8px;bottom:6px;font-size:11px;opacity:.7;z-index:2">v7 · 12-14</div>
   <div id=dt style="position:absolute;left:6px;top:6px;font:12px monospace;background:#000a;padding:3px 6px;border-radius:4px;z-index:2;display:none;white-space:pre"></div>
 </div>
 <div id=m>
@@ -83,6 +83,99 @@ document.querySelector('#top span:nth-child(4)').onclick = e => {
   e.target.style.background = dbg ? '#fd0' : '';
   dt.style.display = dbg ? 'block' : 'none';
 };
+
+// Debug: drag a red eye circle onto the real eye; the app locks there and tracks from it
+let drag = null;
+const toVid = (cx, cy) => {
+  const r = c.getBoundingClientRect(), k = Math.max(r.width / c.width, r.height / c.height);
+  let x = (cx - r.left - (r.width - c.width * k) / 2) / k, y = (cy - r.top - (r.height - c.height * k) / 2) / k;
+  if (face === 'user') x = c.width - x;
+  return [x, y, k];
+};
+c.style.touchAction = 'none';
+// Tap an eye, then its partner: snap each tap to the nearest dark bead and lock that pair by hand
+let pend = null, pendT = 0;
+const hint = document.createElement('div');
+hint.style.cssText = 'position:absolute;top:44px;left:50%;transform:translateX(-50%);background:#000b;padding:4px 12px;border-radius:12px;font-size:13px;z-index:3;display:none;pointer-events:none;white-space:nowrap';
+document.getElementById('pv').appendChild(hint);
+const say = (txt, ms) => { hint.textContent = txt; hint.style.display = txt ? 'block' : 'none'; clearTimeout(say.t); if (txt) say.t = setTimeout(() => hint.style.display = 'none', ms || 2500); };
+function snapEye(x, y, k) {
+  grabFrame();
+  const rad = 45 / k, mean = (a, b) => (lum(a - 2, b) + lum(a + 2, b) + lum(a, b - 2) + lum(a, b + 2) + lum(a, b)) / 5;
+  let bx = x, by = y, bm = 1e9;
+  for (let dy = -rad; dy <= rad; dy += 2) for (let dx = -rad; dx <= rad; dx += 2) {
+    if (dx * dx + dy * dy > rad * rad) continue;
+    const m = mean(x + dx, y + dy) + .02 * Math.hypot(dx, dy); // prefer the tap if equally dark
+    if (m < bm) { bm = m; bx = x + dx; by = y + dy; }
+  }
+  // Bead size: march outward until the fur gets lighter
+  let ring = 0;
+  for (let a = 0; a < 8; a++) ring += lum(bx + Math.cos(a * .785) * 22, by + Math.sin(a * .785) * 22);
+  const mid = (lum(bx, by) + ring / 8) / 2;
+  let tot = 0;
+  for (let a = 0; a < 8; a++) { let r = 1; while (r < 22 && lum(bx + Math.cos(a * .785) * r, by + Math.sin(a * .785) * r) < mid) r++; tot += r; }
+  return {x: bx, y: by, R: Math.max(2.5, Math.min(18, tot / 8))};
+}
+function placePair(a, q) {
+  const [l, r] = a.x <= q.x ? [a, q] : [q, a], R = (l.R + r.R) / 2, sep = Math.hypot(r.x - l.x, r.y - l.y), t = performance.now();
+  let b = bears.find(o => o.E && Math.hypot((o.E.l[0] + o.E.r[0]) / 2 - (l.x + r.x) / 2, (o.E.l[1] + o.E.r[1]) / 2 - (l.y + r.y) / 2) < sep * 1.5);
+  if (!b) {
+    b = {id: ++bearIds, miss: 0, conf: t, cls: 'teddy bear', x: (l.x + r.x) / 2 - sep * 1.6, y: (l.y + r.y) / 2 - sep * 1.3, w: sep * 3.2, h: sep * 3.2,
+      t0: t, seen: t, lock: 0, dis: 0, bs: null, ba: 0, wv: false};
+    bears.push(b);
+    if (bears.length > 4) bears.shift();
+  }
+  b.E = null; b.seen = t;
+  grabFrame();
+  anchor(b, [l.x, l.y], [r.x, r.y], R);
+  b.manual = true; b.lock = LOCK; b.locked = true; b.conf = t; b.bs = null; b.fix = null;
+}
+function pickEye(x, y, k) {
+  const now = performance.now(), p = snapEye(x, y, k);
+  if (pend && now - pendT < 8000) {
+    const sep = Math.hypot(p.x - pend.x, p.y - pend.y);
+    if (sep > 12 && sep < c.width * .6 && Math.abs(p.y - pend.y) < sep * .6) {
+      placePair(pend, p); pend = null; say('Eyes set. Blinking starts when the phone is still.', 3500); return;
+    }
+  }
+  pend = p; pendT = now; say('Eye marked. Now tap its other eye.', 8000);
+}
+c.addEventListener('pointerdown', e => {
+  const [x, y, k] = toVid(e.clientX, e.clientY);
+  if (!dbg) { pickEye(x, y, k); return; }
+  let best = null;
+  for (const b of bears) if (b.E) for (const w of ['l', 'r']) {
+    const d = Math.hypot(b.E[w][0] - x, b.E[w][1] - y) * k;
+    if (d < 90 && (!best || d < best.d)) best = {b, w, d};
+  }
+  if (!best) { pickEye(x, y, k); return; }
+  e.preventDefault(); c.setPointerCapture(e.pointerId);
+  const E = best.b.E;
+  drag = {b: best.b, w: best.w, x0: x, y0: y, o: [E.l.slice(), E.r.slice()], p0: E[best.w].slice()};
+  best.b.drag = true;
+});
+c.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const [x, y] = toVid(e.clientX, e.clientY), E = drag.b.E;
+  if (!E) return;
+  E[drag.w] = [drag.p0[0] + x - drag.x0, drag.p0[1] + y - drag.y0];
+  if (E.one) E.r = E.l.slice();
+  E.v = [0, 0];
+});
+const endDrag = () => {
+  if (!drag) return;
+  const b = drag.b, E = b.E;
+  b.drag = false;
+  if (E) {
+    const sep = E.sep || 1, f = (n, o) => ((n[0] - o[0]) / sep).toFixed(2) + ',' + ((n[1] - o[1]) / sep).toFixed(2);
+    b.fix = `moved L(${f(E.l, drag.o[0])}) R(${f(E.r, drag.o[1])}) sep ${sep.toFixed(0)}px R ${E.R.toFixed(1)}`;
+    anchor(b, E.l, E.r, E.R, E.one);
+    b.manual = true; b.lock = LOCK; b.locked = true; b.conf = performance.now(); b.bs = null;
+  }
+  drag = null;
+};
+c.addEventListener('pointerup', endDrag);
+c.addEventListener('pointercancel', endDrag);
 
 f.onclick = async () => {
   if (sw) return;
@@ -242,7 +335,7 @@ async function detect() {
           wv: o ? o.wv : null,
           sd: o ? o.sd : Math.random() < .5 ? 1 : -1,
           E: o && o.E, rh: o && o.rh, sh: o && o.sh, dis: o ? o.dis : 0, locked: o && o.locked,
-          lock: o ? o.lock : 0, bs: o ? o.bs : null, ba: o ? o.ba : 0,
+          manual: o && o.manual, fix: o && o.fix, drag: o && o.drag, lock: o ? o.lock : 0, bs: o ? o.bs : null, ba: o ? o.ba : 0,
           seen: now
         };
       });
@@ -302,7 +395,7 @@ function motion() {
       else {
         stillSince = 0;
         // Camera moving: forget the lock and hide lids; re-find + re-confirm eyes once still
-        for (const b of bears) { b.lock = 0; b.locked = false; b.bs = null; b.dis = 0; }
+        for (const b of bears) { if (b.manual) continue; b.lock = 0; b.locked = false; b.bs = null; b.dis = 0; }
       }
     }
     prevM = g;
@@ -326,7 +419,7 @@ function bearBlink(b, t) {
   // conf = last time the eye finder saw these eyes; without that the tracker alone may have drifted
   if (!E || !b.locked || t - E.ok > 200 || t - b.conf > 2500 || !isStill(t)) return null;
   if (E.one && !twoBears(b)) return null;
-  if (!eyesOK(E)) return null;
+  if (!b.manual && !eyesOK(E)) return null;
   // Just locked: first blink within ~0.4s, randomised per bear so bears don't blink in unison
   if (b.bs == null) { b.bs = -1e9; b.ba = t + Math.random() * 400; }
   if (t >= b.ba) {
@@ -474,11 +567,11 @@ function track(b, t) {
   E.v = [dx * .5, dy * .5];
   E.l = nl; E.r = nr;
   // Not on dark beads any more? Lost the eyes: hide lids and re-find
-  if (!eyesOK(E)) {
+  if (!b.manual && !eyesOK(E)) {
     if (++E.off > 6) { b.E = null; b.lock = 0; b.locked = false; b.bs = null; return; }
   } else E.off = 0;
   // Only one eye on a bead for a long time: the other has drifted off, re-find
-  if (!E.one && (beadOK(E.l[0], E.l[1], E.R) !== beadOK(E.r[0], E.r[1], E.R))) { if (++E.half > 20) { b.E = null; b.lock = 0; b.locked = false; b.bs = null; return; } } else E.half = 0;
+  if (!b.manual && !E.one && (beadOK(E.l[0], E.l[1], E.R) !== beadOK(E.r[0], E.r[1], E.R))) { if (++E.half > 20) { b.E = null; b.lock = 0; b.locked = false; b.bs = null; return; } } else E.half = 0;
   b.x += dx; b.y += dy;
   if (b.tx != null) { b.tx += dx; b.ty += dy; }
   b.sh = [(b.sh ? b.sh[0] : 0) + dx, (b.sh ? b.sh[1] : 0) + dy];
@@ -490,13 +583,14 @@ function track(b, t) {
   }
 }
 function trackAll(t) {
-  if (bears.some(b => b.E) && grabFrame()) bears.forEach(b => track(b, t));
+  if (bears.some(b => b.E) && grabFrame()) bears.forEach(b => { if (!b.drag) track(b, t); });
 }
 
 // Eye finder: dark-blob pairs in the head area of the bear box. A pair only counts if it
 // looks like a face: similar-size eyes, a nose-sized dark blob below, lighter muzzle around it.
 // Head area = top of box, at most ~1 box-width tall, so it works for close-ups and full bodies.
 function feat(b) {
+  if (b.manual) { if (b.E) { b.conf = performance.now(); return; } b.manual = false; }
   if (!FL || !(b.w > 8 && b.h > 8)) return;
   const GW = 128;
   const rw = b.w, rh = Math.min(b.h * .85, b.w * 1.1);
@@ -995,7 +1089,7 @@ setInterval(() => {
   if (!dbg) return;
   const t = performance.now();
   dt.textContent = `${isStill(t) ? 'STILL ' : 'moving'}  shake ${shake.toFixed(1)} (still < ${STILL})  ${fallbackActive ? 'backup' : 'webgl'}\n` +
-    (bears.length ? bears.map((b, i) => `bear ${i + 1}: ${b.E ? b.E.one ? 'one eye' : 'eyes' : 'no eyes'}  confirm ${Math.min(b.lock || 0, LOCK)}/${LOCK}${b.locked ? '  LOCKED' : ''}`).join('\n') : 'no bear');
+    ('drag a red circle onto the eye\n' + (bears.length ? bears.map((b, i) => `bear ${i + 1}: ${b.E ? b.E.one ? 'one eye' : 'eyes' : 'no eyes'}  confirm ${Math.min(b.lock || 0, LOCK)}/${LOCK}${b.locked ? '  LOCKED' : ''}${b.manual ? '  MANUAL' : ''}${b.fix ? '\n   ' + b.fix : ''}`).join('\n') : 'no bear'));
 }, 200);
 
 // Keep the phone screen from dimming/locking while the camera is open
