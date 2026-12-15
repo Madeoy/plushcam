@@ -37,7 +37,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-
   <canvas id=c></canvas>
   <div id=tm style="position:absolute;top:10px;left:50%;transform:translateX(-50%);background:#e22;padding:3px 10px;border-radius:12px;font-size:14px;display:none"></div>
   <div id=z><b>.6</b><b class=on>1x</b><b>3</b></div>
-  <div id=ver style="position:absolute;right:8px;bottom:6px;font-size:11px;opacity:.7;z-index:2">v7 · 12-14</div>
+  <div id=ver style="position:absolute;right:8px;bottom:6px;font-size:11px;opacity:.7;z-index:2">v8 · 12-14</div>
   <div id=dt style="position:absolute;left:6px;top:6px;font:12px monospace;background:#000a;padding:3px 6px;border-radius:4px;z-index:2;display:none;white-space:pre"></div>
 </div>
 <div id=m>
@@ -335,7 +335,7 @@ async function detect() {
           wv: o ? o.wv : null,
           sd: o ? o.sd : Math.random() < .5 ? 1 : -1,
           E: o && o.E, rh: o && o.rh, sh: o && o.sh, dis: o ? o.dis : 0, locked: o && o.locked,
-          manual: o && o.manual, fix: o && o.fix, drag: o && o.drag, lock: o ? o.lock : 0, bs: o ? o.bs : null, ba: o ? o.ba : 0,
+          memo: o && o.memo, manual: o && o.manual, fix: o && o.fix, drag: o && o.drag, lock: o ? o.lock : 0, bs: o ? o.bs : null, ba: o ? o.ba : 0,
           seen: now
         };
       });
@@ -519,6 +519,7 @@ function anchor(b, l, r, R, one) {
   E.tl = grid(l[0], l[1], E.cell, TS, E.tl || new Float32Array(TS * TS)); E.cl = norm(E.tl);
   E.tr = grid(r[0], r[1], E.cell, TS, E.tr || new Float32Array(TS * TS)); E.cr = norm(E.tr);
   E.sep = E.sep0 = one ? R * 8 : Math.hypot(r[0] - l[0], r[1] - l[1]);
+  if (!one) b.memo = {dx: r[0] - l[0], dy: r[1] - l[1], R};
   E.ang0 = Math.atan2(r[1] - l[1], r[0] - l[0]);
   E.bad = 0; E.off = 0; E.half = 0; E.ok = performance.now(); E.fid = frameId;
 }
@@ -792,6 +793,17 @@ function feat(b) {
     } else if (!E || !E.one || ++b.dis >= 2) {
       b.lock = 0; b.locked = false; b.bs = null; b.dis = 0;
     } else return;
+    // Seen this bear with two eyes before? Look for the partner where the old layout puts it
+    if (b.memo) {
+      const k = R / b.memo.R, dx = b.memo.dx * k, dy = b.memo.dy * k, R2 = Math.max(R, 3);
+      const cand = [[p, [p[0] + dx, p[1] + dy]], [[p[0] - dx, p[1] - dy], p]]
+        .filter(([l, r]) => beadOK(l[0], l[1], R2) && beadOK(r[0], r[1], R2));
+      if (cand.length) {
+        const [l, r] = cand[0];
+        anchor(b, l, r, R); b.lock = LOCK; b.locked = true; b.dis = 0; b.conf = now;
+        return;
+      }
+    }
     anchor(b, p, p, R, true);
     b.conf = now;
     if (b.lock >= LOCK) b.locked = true;
