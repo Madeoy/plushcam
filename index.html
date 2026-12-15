@@ -37,7 +37,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-
   <canvas id=c></canvas>
   <div id=tm style="position:absolute;top:10px;left:50%;transform:translateX(-50%);background:#e22;padding:3px 10px;border-radius:12px;font-size:14px;display:none"></div>
   <div id=z><b>.6</b><b class=on>1x</b><b>3</b></div>
-  <div id=ver style="position:absolute;right:8px;bottom:6px;font-size:11px;opacity:.7;z-index:2">v4 · 11-28</div>
+  <div id=ver style="position:absolute;right:8px;bottom:6px;font-size:11px;opacity:.7;z-index:2">v5c · 12-14</div>
   <div id=dt style="position:absolute;left:6px;top:6px;font:12px monospace;background:#000a;padding:3px 6px;border-radius:4px;z-index:2;display:none;white-space:pre"></div>
 </div>
 <div id=m>
@@ -326,6 +326,7 @@ function bearBlink(b, t) {
   // conf = last time the eye finder saw these eyes; without that the tracker alone may have drifted
   if (!E || !b.locked || t - E.ok > 200 || t - b.conf > 2500 || !isStill(t)) return null;
   if (E.one && !twoBears(b)) return null;
+  if (!eyesOK(E)) return null;
   // Just locked: first blink within ~0.4s, randomised per bear so bears don't blink in unison
   if (b.bs == null) { b.bs = -1e9; b.ba = t + Math.random() * 400; }
   if (t >= b.ba) {
@@ -417,7 +418,7 @@ function matchEye(T, tc, cx, cy, cell) {
 }
 // (Re)grab eye templates at the current frame
 function anchor(b, l, r, R, one) {
-  const E = b.E || (b.E = {v: [0, 0], bad: 0});
+  const E = b.E || (b.E = {v: [0, 0], bad: 0, off: 0, half: 0});
   E.one = !!one; // only one eye visible: r is the same point as l
   E.l = [l[0], l[1]]; E.r = [r[0], r[1]];
   E.R = R;
@@ -426,8 +427,22 @@ function anchor(b, l, r, R, one) {
   E.tr = grid(r[0], r[1], E.cell, TS, E.tr || new Float32Array(TS * TS)); E.cr = norm(E.tr);
   E.sep = E.sep0 = one ? R * 8 : Math.hypot(r[0] - l[0], r[1] - l[1]);
   E.ang0 = Math.atan2(r[1] - l[1], r[0] - l[0]);
-  E.bad = 0; E.ok = performance.now(); E.fid = frameId;
+  E.bad = 0; E.off = 0; E.half = 0; E.ok = performance.now(); E.fid = frameId;
 }
+// Is there still a dark bead at (x,y)? Compares the eye centre with a ring of fur around it.
+// Catches a tracker that has slid off the eyes onto chest/shoulder fur.
+function beadOK(x, y, R) {
+  if (!FL) return true;
+  let c = 0;
+  for (const [dx, dy] of [[0,0],[.5,0],[-.5,0],[0,.5],[0,-.5]]) c += lum(x + dx*R, y + dy*R);
+  c /= 5;
+  // Centre must be darker than most of the fur around it (some of the ring may hit the nose, other eye or background)
+  let darker = 0;
+  for (let k = 0; k < 8; k++) { const a = k * Math.PI / 4; const q = lum(x + Math.cos(a) * R * 2.4, y + Math.sin(a) * R * 2.4); if (c < q * .88 && q - c > 6) darker++; }
+  return darker >= 4;
+}
+// Either eye on a dark bead is enough (the other may be half hidden in fur)
+const eyesOK = E => beadOK(E.l[0], E.l[1], E.R) || (!E.one && beadOK(E.r[0], E.r[1], E.R));
 // Follow the eyes frame by frame (pans, tilts, roll, zoom); moves the bear box with them
 function track(b, t) {
   const E = b.E;
@@ -450,12 +465,20 @@ function track(b, t) {
     }
     const m = gl && (!gr || ml.q <= mr.q) ? ml : mr, o = m === ml ? E.l : E.r;
     const dx = m.x - o[0], dy = m.y - o[1];
+    // One eye alone must not drag the pair far in a single frame (that is how lids slide onto the chest)
+    if (Math.hypot(dx, dy) > E.sep * .4) { if (++E.bad > 4) { b.E = null; b.lock = 0; b.locked = false; b.bs = null; } return; }
     nl = [E.l[0] + dx, E.l[1] + dy]; nr = [E.r[0] + dx, E.r[1] + dy];
   }
   E.bad = 0; E.ok = t;
   const dx = (nl[0] + nr[0] - E.l[0] - E.r[0]) / 2, dy = (nl[1] + nr[1] - E.l[1] - E.r[1]) / 2;
   E.v = [dx * .5, dy * .5];
   E.l = nl; E.r = nr;
+  // Not on dark beads any more? Lost the eyes: hide lids and re-find
+  if (!eyesOK(E)) {
+    if (++E.off > 6) { b.E = null; b.lock = 0; b.locked = false; b.bs = null; return; }
+  } else E.off = 0;
+  // Only one eye on a bead for a long time: the other has drifted off, re-find
+  if (!E.one && (beadOK(E.l[0], E.l[1], E.R) !== beadOK(E.r[0], E.r[1], E.R))) { if (++E.half > 20) { b.E = null; b.lock = 0; b.locked = false; b.bs = null; return; } } else E.half = 0;
   b.x += dx; b.y += dy;
   if (b.tx != null) { b.tx += dx; b.ty += dy; }
   b.sh = [(b.sh ? b.sh[0] : 0) + dx, (b.sh ? b.sh[1] : 0) + dy];
@@ -561,7 +584,7 @@ function feat(b) {
     if (p.x > q.x) [p, q] = [q, p];
     const ex = q.x - p.x, ey = q.y - p.y, sep = Math.hypot(ex, ey);
     // |ey| up to 0.42*sep allows ~23 degrees of phone roll; a full-body box is much wider than the eye gap
-    if (sep < GW*.06 || sep > GW*(b.h > b.w * 1.15 ? .41 : .6) || Math.abs(ey) > sep*.42) continue;
+    if (sep < GW*.06 || sep > GW*(b.h > b.w * 1.15 ? .41 : .6) || Math.abs(ey) > sep*.32) continue;
     if (b.h > b.w * 1.15 && (p.x < GW*.1 || q.x > GW*.9)) continue; // not out at the edge of a full-body box
     const ratio = Math.min(p.r, q.r) / Math.max(p.r, q.r);
     if (ratio < .4 || Math.max(p.r, q.r) > sep*.35) continue;
@@ -573,6 +596,11 @@ function feat(b) {
     // Both eyes sit in similar fur; a dark gap beside the head has a much darker surround than a real eye
     const sp = box(p.x, p.y, 6), sq = box(q.x, q.y, 6);
     if (Math.min(sp, sq) < Math.max(sp, sq) * .78) continue;
+    // Each eye must itself be a dark bead (not a fur shadow beside the real eye)
+    const rb = Math.max(Math.min(Math.max(p.r, q.r), sep * .12) * cx, 2.5);
+    if (!beadOK(b.x + (p.x + .5) * cx, b.y + (p.y + .5) * cy, rb) || !beadOK(b.x + (q.x + .5) * cx, b.y + (q.y + .5) * cy, rb)) continue;
+    // Eye height must match the line the pair makes: both eyes about equally dark
+    if (Math.abs(p.mn - q.mn) > gm * .2) continue;
     let nose = null, na = 0, nc = 0;
     for (const c of noses) {
       if (c === p || c === q) continue;
