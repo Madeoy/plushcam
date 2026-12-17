@@ -81,7 +81,6 @@ let sw = 0, dbg = 0;
 document.querySelector('#top span:nth-child(4)').onclick = e => {
   dbg = !dbg;
   e.target.style.background = dbg ? '#fd0' : '';
-  dt.style.display = dbg ? 'block' : 'none';
 };
 
 // Debug: drag a red eye circle onto the real eye; the app locks there and tracks from it
@@ -1101,7 +1100,7 @@ setInterval(() => {
   if (!dbg) return;
   const t = performance.now();
   dt.textContent = `${isStill(t) ? 'STILL ' : 'moving'}  shake ${shake.toFixed(1)} (still < ${STILL})  ${fallbackActive ? 'backup' : 'webgl'}\n` +
-    ('drag a red circle onto the eye\n' + (bears.length ? bears.map((b, i) => `bear ${i + 1}: ${b.E ? b.E.one ? 'one eye' : 'eyes' : 'no eyes'}  confirm ${Math.min(b.lock || 0, LOCK)}/${LOCK}${b.locked ? '  LOCKED' : ''}${b.manual ? '  MANUAL' : ''}${b.fix ? '\n   ' + b.fix : ''}`).join('\n') : 'no bear'));
+    ((bears.length ? bears.map((b, i) => `bear ${i + 1}: ${b.E ? b.E.one ? 'one eye' : 'eyes' : 'no eyes'}  confirm ${Math.min(b.lock || 0, LOCK)}/${LOCK}${b.locked ? '  LOCKED' : ''}${b.manual ? '  MANUAL' : ''}${b.fix ? '\n   ' + b.fix : ''}`).join('\n') : 'no bear'));
 }, 200);
 
 // Keep the phone screen from dimming/locking while the camera is open
